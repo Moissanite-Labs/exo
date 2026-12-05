@@ -15,6 +15,7 @@ follow [docs/VERSIONING.md](docs/VERSIONING.md): SemVer, with a codename per MAJ
 - Added a gate PR preflight job that runs plugin acceptance and the base comparator, retaining its differential artifact (#423). Hosted execution and required-check configuration remain pending.
 
 ### Fixed
+- Chat Threads sidebar groups delegated scout sessions beneath their parent conversation (canonical port of exo-desktop #83). Grouping uses only the session's own `parent` + `kind="subagent"` metadata from `session.list`, never a title prefix; a scout whose parent is not in the list stays top-level as an orphan, still openable. A thread with no title shows `Untitled thread` (or `Untitled scout`) plus its full session id.
 - `exo trace` names up to three unpriced routes, including child turns, with the config key for trace estimates
   and counts remaining routes. When a spend contract is missing, the refusal points to `docs/MODEL-SPEND.md`.
   An estimate does not pin a spend contract or extend audited native ceilings. Admission and accounting are

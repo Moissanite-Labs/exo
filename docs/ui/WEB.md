@@ -263,6 +263,12 @@ The Providers tab (D-034, demo data) is in `docs/ui/`: `web-providers.png` and `
   The page asks for the thread list again after each change, and two such requests can answer in either
   order. Only an answer to a later request replaces the list on screen, so a list asked for before a new
   thread existed cannot hide that thread once a newer list shows it (#859).
+  Delegated scout sessions (kind `subagent` with a `parent` session, as `session.list` reports) sit beneath
+  their parent conversation, expandable, with their scout count and running scouts shown on the parent; a scout
+  whose parent is not in the filtered list stays top-level as an orphan, still openable. Grouping never infers
+  ownership from a title. A thread with no title shows `Untitled thread` (or `Untitled scout`) plus its full
+  session id, not just the id. Choosing a scout, or collapsing its parent, does not switch the active
+  conversation's composer draft.
 - **Reading position.** Show latest messages appears when the reader moves away from the newest messages.
   It returns to the newest item in either saved layout. Incoming text preserves the reader's position;
   readers already at the newest item continue following it. So does the redraw each time the event stream catches
