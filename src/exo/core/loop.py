@@ -83,6 +83,8 @@ class _SessionState:
         self.interrupt = asyncio.Event()
         self.steer: list[Message] = []
         self.running = self.accepting_steers = False
+        self.model: str | None = None  # requested route for all calls of the running turn
+        self.main_ref: str | None = None  # authorized override, also used when a worker falls back to main
         self.total = Usage()
         self.stats: dict[str, int] = {}  # this turn's timing summary, filled as it runs (D-025)
 
@@ -106,6 +108,7 @@ class Loop:
         self.run_tool = run_tool
         self.system_prompt = system_prompt
         self.model = model
+        self.session_model: Callable[[str], str | None] | None = None  # set only on the engine's main loop
         self.max_iterations = max_iterations
         self.wrap_up = wrap_up  # at the round cap, one tool-less call to report progress and what remains
         self.max_retries = max_retries
@@ -193,6 +196,10 @@ class Loop:
             return None
         async with st.lock:
             self.store.assert_open(session)  # locked while this send waited (a child that finished): no turn runs
+            # Resolve after the queue lock and before the first await. A change during a turn
+            # applies to the next one, including when this one takes steers or retries.
+            st.main_ref = self.main_ref_for(session)
+            st.model = (st.main_ref if self.session_model else None) or self.model
             st.running = st.accepting_steers = True
             st.interrupt.clear()
             try:
@@ -200,6 +207,20 @@ class Loop:
             finally:
                 st.running = st.accepting_steers = False
                 st.interrupt.clear()
+
+    def main_ref_for(self, session: str) -> str | None:
+        """Only explicit choices override the configured main fallback chain."""
+        st = self._state.get(session)
+        if st is not None and st.running:
+            return st.main_ref
+        return self.session_model(session) if self.session_model else self.provider_opts.get("main_ref")
+
+    def model_for(self, session: str) -> str | None:
+        """The running turn's snapshot, or the choice for the next turn."""
+        st = self._state.get(session)
+        if st is not None and st.running:
+            return st.model
+        return (self.session_model(session) if self.session_model else None) or self.model
 
     # ---------------------------------------------------------------- turn
 
@@ -228,7 +249,7 @@ class Loop:
                 soul = self.before_turn() or ""
             except Exception as exc:  # a failed refresh keeps the old prompt; the turn still runs
                 await self._emit(trace.error_body("before_turn", exc), session)
-        await self._emit(ev.TurnStarted(turn_id=turn_id, model=self.model or "", soul=soul), session)
+        await self._emit(ev.TurnStarted(turn_id=turn_id, model=st.model or "", soul=soul), session)
         turn_no = self.store.user_turns(session)  # counted in SQL, not by decoding the whole session (#254)
         author = provenance.author_of(user)
         remembered = not self.store.private(session)  # D-028: no memory write sees a private thread or its child
@@ -271,7 +292,7 @@ class Loop:
             await self._memory("checkpoint", session_id=session, messages=recent, reason="turn")
         if hasattr(self.context, "on_turn_complete"):
             await maybe_await(self.context.on_turn_complete(session, result.last_usage))  # the last prompt's size
-        info = self.store.update_session(session, **({"model": self.model} if self.model else {}))
+        info = self.store.update_session(session, **({"model": st.model} if st.model else {}))
         await self._emit(ev.SessionUpdated(session=info), session)
         if self.on_turn_end is not None:
             try:
@@ -433,7 +454,7 @@ class Loop:
         if stream.usage is not None:
             result.usage, result.last_usage = result.usage + stream.usage, stream.usage
             st.total = st.total + stream.usage
-            await self._emit(ev.UsageUpdated(usage=stream.usage, session_total=st.total, model=stream.route or self.model or ""), session)
+            await self._emit(ev.UsageUpdated(usage=stream.usage, session_total=st.total, model=stream.route or st.model or ""), session)
         if stream.error is None:
             return False
         result.error = stream.error.error or "provider error"
@@ -458,7 +479,7 @@ class Loop:
         if s.error is None:  # the route the router stamped, else the attempt that succeeded (D-025)
             served = s.route or next((a.get("route", "") for a in reversed(s.attempts) if a.get("outcome") == "ok"), "")
         await self._emit(ev.ModelCall(
-            call_id=call_id, iteration=iteration + 1, role=role, requested=self.model or "", route=served,
+            call_id=call_id, iteration=iteration + 1, role=role, requested=st.model or "", route=served,
             attempts=s.attempts, ttft_ms=s.first_ms, total_ms=s.total_ms, usage=s.usage,
             stop_reason=(s.done.stop_reason or "") if s.done is not None else stop,
             error=trace.scrub(s.error.error, 300) if s.error is not None else "", retries=s.retries), session)
@@ -485,8 +506,12 @@ class Loop:
         if st.interrupt.is_set():  # stopped before the call began: nothing reached the provider, so no record
             raise _Interrupted()
         opts = dict(self.provider_opts)
-        if self.model:
-            opts["model"] = self.model
+        if st.model:
+            opts["model"] = st.model
+            if st.main_ref:
+                opts["main_ref"] = st.main_ref
+            elif self.session_model and st.model != self.model:  # default changed during this turn
+                opts["main_ref"] = st.model
         # providers that route or cache per conversation send it as a header; all threads of one agent are one
         # conversation to them (D-028), so they share the provider's prompt cache
         key = getattr(self.context, "cache_key", None)

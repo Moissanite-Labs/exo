@@ -118,7 +118,8 @@ class Hello:
 @command("session.create")
 class SessionCreate:
     """Start a thread of the agent: a new focus in the same memory (D-028). ``kind="private"`` makes a thread
-    whose entries are logged but never enter the agent's tree, other threads or search."""
+    whose entries are logged but never enter the agent's tree, other threads or search.
+    Choosing a model explicitly requires the principal, as in models.set."""
 
     title: str = ""
     seat: str | None = None
@@ -249,7 +250,7 @@ class ModelsList:
 class ModelsSet:
     model: str
     role: str = "main"  # router role, e.g. main, summarize, review
-    session: str | None = None  # None = default for new sessions
+    session: str | None = None  # main only. None sets the shared default for threads without a choice.
 
 
 @command("tools.list")

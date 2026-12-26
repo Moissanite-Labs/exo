@@ -69,6 +69,8 @@ CREATE TABLE IF NOT EXISTS captures (
 
 # Columns added by D-028; older files get them on open.
 UPGRADES = (("sessions", "agent", "TEXT"), ("sessions", "kind", "TEXT NOT NULL DEFAULT ''"),
+            # Only an authorized selection goes here. Legacy model values include untrusted client labels.
+            ("sessions", "main_model", "TEXT"),
             ("messages", "agent", "TEXT"), ("messages", "pos", "INTEGER"), ("messages", "hash", "TEXT"),
             ("messages", "hidden", "INTEGER NOT NULL DEFAULT 0"),
             ("messages", "copy_pos", "INTEGER"),  # derived original position of a fork copy (#450)
@@ -228,22 +230,26 @@ class SessionStore:
 
     def create_session(self, title: str = "", seat: str | None = None, model: str | None = None,
                        cwd: str | None = None, parent: str | None = None, fork_seq: int | None = None,
-                       id: str | None = None, agent: str | None = None, kind: str = "") -> SessionInfo:
+                       id: str | None = None, agent: str | None = None, kind: str = "",
+                       main_model: str | None = None) -> SessionInfo:
         """``agent`` makes this a thread of that agent's one memory; ``kind`` is thread (default for an agent),
         private, scheduled or subagent."""
         with self._lock:
-            sid = self._new_session(self._db, id, title, seat, model, canonical_cwd(cwd), parent, fork_seq, agent, kind)
+            sid = self._new_session(self._db, id, title, seat, model, canonical_cwd(cwd), parent, fork_seq,
+                                    agent, kind, main_model)
         return self.get_session(sid)  # type: ignore[return-value]
 
     @staticmethod
     def _new_session(db: sqlite3.Connection, sid: str | None, title: str, seat: str | None, model: str | None,
-                     cwd: str | None, parent: str | None, fork_seq: int | None, agent: str | None, kind: str) -> str:
+                     cwd: str | None, parent: str | None, fork_seq: int | None, agent: str | None, kind: str,
+                     main_model: str | None) -> str:
         sid, ts = sid or new_id("s"), now_ts()
         kind = (kind or "thread") if agent else ""
         if kind and kind not in (*LOGGED_KINDS, "subagent"):
             raise ValueError(f"unknown thread kind {kind!r}")
-        db.execute("INSERT INTO sessions (id, title, seat, model, cwd, parent, fork_seq, created, updated, agent, kind)"
-                   " VALUES (?,?,?,?,?,?,?,?,?,?,?)", (sid, title, seat, model, cwd, parent, fork_seq, ts, ts, agent, kind))
+        db.execute("INSERT INTO sessions (id, title, seat, model, cwd, parent, fork_seq, created, updated, agent, kind,"
+                   " main_model) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (sid, title, seat, model, cwd, parent, fork_seq, ts, ts, agent, kind, main_model))
         from exo.core.seat_binding_conformance import maybe_note_session_row
 
         maybe_note_session_row(seat=seat, session_id=sid)
@@ -252,13 +258,19 @@ class SessionStore:
     def _info(self, row: sqlite3.Row, count: int | None = None) -> SessionInfo:
         if count is None:
             (count,) = self._q("SELECT COUNT(*) FROM messages WHERE session=? AND hidden=0", (row["id"],))[0]
-        return SessionInfo(id=row["id"], title=row["title"], seat=row["seat"], model=row["model"],
+        return SessionInfo(id=row["id"], title=row["title"], seat=row["seat"],
+                           model=row["main_model"] or row["model"],
                            cwd=row["cwd"], parent=row["parent"], created=row["created"],
                            updated=row["updated"], message_count=count, agent=row["agent"], kind=row["kind"] or "")
 
     def get_session(self, sid: str) -> SessionInfo | None:
         rows = self._q("SELECT * FROM sessions WHERE id=?", (sid,))
         return self._info(rows[0]) if rows else None
+
+    def main_model(self, sid: str) -> str | None:
+        """The principal's selection, independent of the previous turn's reported model."""
+        rows = self._q("SELECT main_model FROM sessions WHERE id=?", (sid,))
+        return rows[0]["main_model"] if rows else None
 
     def list_sessions(self, limit: int = 50, seat: str | None = None, agent: str | None = None) -> list[SessionInfo]:
         # One query: the limited selection is a subquery, so each correlated count runs only for a
@@ -284,7 +296,7 @@ class SessionStore:
             " s.kind FROM sessions s JOIN up ON s.id=up.parent) SELECT 1 FROM up WHERE kind='private'", (sid,)))
 
     def update_session(self, sid: str, **fields: Any) -> SessionInfo:
-        allowed = {"title", "seat", "model", "cwd"}
+        allowed = {"title", "seat", "model", "cwd", "main_model"}
         bad = set(fields) - allowed
         if bad:
             raise ValueError(f"cannot update {sorted(bad)}")
@@ -466,7 +478,8 @@ class SessionStore:
                 plan = build(db)  # the parent changed after the snapshot: build again, under the lock this time
             upto, _ids, whole, copies, fts = plan
             child = self._new_session(db, None, title or parent.title, parent.seat, parent.model, cwd, sid, upto,
-                                      parent.agent, parent.kind if parent.kind != "scheduled" else "thread")
+                                      parent.agent, parent.kind if parent.kind != "scheduled" else "thread",
+                                      self.main_model(sid))
             db.executemany("INSERT INTO messages (id, session, seq, role, created, data, copy_pos)"
                            " VALUES (?,?,?,?,?,?,json_extract(?, '$.meta.pos'))",
                            [(mid, child, seq, role, ts, data, data) for mid, seq, role, ts, data in copies])

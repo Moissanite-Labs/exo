@@ -208,7 +208,8 @@ async def _run(router: Any, role: str, state: Any, question: dict[str, Any],
     tried = 0
     attempted: set[tuple[str, str]] = set()  # each (credential, model) at most once per call
     spared = router.chain(spare) if spare else []
-    routes = [r for r in router.chain(role) if r not in spared]
+    current = router.gate_main_ref.get() if spare == "main" else None
+    routes = [r for r in router.chain(role) if r not in spared and r.ref != current]
     for route in routes:
         while (picked := await router._pick_async(route, attempted=attempted)) is not None:
             cred, sole = picked
