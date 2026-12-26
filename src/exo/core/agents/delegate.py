@@ -235,7 +235,12 @@ class Delegator:
     def _ceiling(self, parent: str) -> str:
         """The parent's tier: its own if it is a child, else the main model's tier (deep when unknown)."""
         e = self.engine
-        return self.tiers.get(parent) or e.router.tier_of(e.loop.model) or "deep"
+        if parent in self.tiers:
+            return self.tiers[parent]
+        # A session choice can lower, but never raise, the engine's existing ceiling.
+        default = e.router.tier_of(e.loop.model) or "deep"
+        selected = e.router.tier_of(e.loop.model_for(parent) or "") or "deep"
+        return min(default, selected, key=TIERS.index)
 
     def _cap(self, parent: str, tier: str) -> str:
         top = self._ceiling(parent)

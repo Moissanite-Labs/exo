@@ -82,8 +82,13 @@ def trace_text(eng: CoreEngine, session: str | None, last: int = 10, calls: bool
     rows = eng.store._q("SELECT body FROM events WHERE session=? AND type='model.call' ORDER BY "
                         "COALESCE(json_extract(body, '$.route'), '') = '', seq DESC LIMIT 1", (session,)) if session else []
     served = (json.loads(rows[0]["body"]).get("route") if rows else "") or "no model call recorded yet"
-    head = [f"running on: {eng.loop.model or '-'} (session model {info.model if info else '-'}, last call served "
-            f"by {served}); chain: {', '.join(r.ref for r in eng.router.chain('main')) or '-'}",
+    model = eng.loop.model_for(session) if session else eng.loop.model
+    try:
+        chain = ", ".join(r.ref for r in eng.router.chain("main", preferred=model)) or "-"
+    except ValueError:  # a previously selected route may no longer be eligible
+        chain = "unavailable"
+    head = [f"running on: {model or '-'} (session model {info.model if info else '-'}, last call served "
+            f"by {served}); chain: {chain}",
             f"harness {eng.findings.version}; {eng.findings.summary()}"]
     open_rows = [r for r in eng.findings.list() if r["status"] in ("open", "reopened")][:5]
     if open_rows:
@@ -111,8 +116,8 @@ async def context_report(eng: CoreEngine, session: str | None) -> dict[str, Any]
     tree = agent_ctx(eng, session)
     assert session is not None  # agent_ctx has validated the thread
     r = tree.report(session, await eng.loop.base_system(session))
-    info = eng._info(session)
-    model = info.model or eng.loop.model or ""
+    eng._info(session)
+    model = eng.loop.model_for(session) or ""
     capacity = eng.router.models.get(model, {}).get("context")
     return {**r, "schema_version": 1, "model": model,
             "capacity": capacity if isinstance(capacity, int) and capacity > 0 else None,

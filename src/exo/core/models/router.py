@@ -175,6 +175,7 @@ class Router:
             self.providers[name] = merge_provider(self.providers.get(name), spec)
         self.models: dict[str, dict] = dict(cat.get("models", {}))
         self.roles: dict[str, list[str]] = {**cat.get("roles", {}), **(roles or {})}
+        self.active_main_refs: Callable[[], set[str]] = set  # additional routes spared by gate decisions (D-081)
         self.provider_auth = dict(provider_auth or {})
         self.instances = dict(instances or {})
         self.env = os.environ if env is None else env
@@ -232,9 +233,9 @@ class Router:
                     "stop_reason": "Model-spend accounting is unavailable; ask the principal to review."}
 
     # --- resolution ----------------------------------------------------------
-    def chain(self, role: str = "main") -> list[Route]:
+    def chain(self, role: str = "main", *, preferred: str | None = None) -> list[Route]:
         """Routes for ``role`` then its fallback roles, without duplicates."""
-        refs: list[str] = []
+        refs = [self.validate_ref(role, preferred).ref] if preferred is not None else []
         for r in [role, *ROLE_FALLBACK.get(role, [] if role == "main" else ["main"])]:
             refs += [x for x in self.roles.get(r) or [] if x not in refs]
         return [rt for rt in map(Route.parse, refs) if self._allows(rt.provider, role)]
@@ -252,15 +253,20 @@ class Router:
         """The highest tier whose configured routes include ``ref``, or None for an unknown model."""
         return next((t for t in reversed(TIERS) if ref in (self.roles.get(t) or [])), None)
 
+    def validate_ref(self, role: str, ref: str) -> Route:
+        """Check a requested route without changing the shared role."""
+        if not ref or ref.startswith("-") or any(c.isspace() for c in ref):
+            raise ValueError(f"bad model ref {ref!r}")
+        route = Route.parse(ref)
+        if route.provider not in self.providers and route.provider not in self.instances:
+            raise ValueError(f"unknown provider {route.provider!r} in {ref!r}")
+        if not self._allows(route.provider, role):
+            raise ValueError(f"provider {route.provider!r} cannot serve role {role!r}")
+        return route
+
     def set_role(self, role: str, refs: list[str]) -> None:
         for ref in refs:
-            if not ref or ref.startswith("-") or any(c.isspace() for c in ref):
-                raise ValueError(f"bad model ref {ref!r}")
-            route = Route.parse(ref)
-            if route.provider not in self.providers and route.provider not in self.instances:
-                raise ValueError(f"unknown provider {route.provider!r} in {ref!r}")
-            if not self._allows(route.provider, role):
-                raise ValueError(f"provider {route.provider!r} cannot serve role {role!r}")
+            self.validate_ref(role, ref)
         self.roles[role] = list(refs)
 
     def prefer(self, role: str, ref: str) -> None:
@@ -487,7 +493,14 @@ class Router:
         last: ProviderEvent | None = None
         failed_credentials: set[str] = set()
         attempted_credentials: set[tuple[str, str]] = set()
-        chain = self.chain(role)
+        # Only the engine's main loop supplies this turn snapshot. Never key selection by
+        # opts["session_id"], the provider cache key shared across an agent's threads.
+        main_ref = opts.pop("main_ref", None)
+        try:
+            chain = self.chain(role, preferred=main_ref if role == "main" else None)
+        except ValueError as exc:  # a persisted choice lost eligibility since it was selected
+            yield error_event(str(exc), None, retryable=False)
+            return
         cut = next((i for i, route in enumerate(chain)
                     if (self.providers.get(route.provider) or {}).get("auth") == "chatgpt"), None)
         if cut is not None:
@@ -593,7 +606,7 @@ class Router:
                     yield ProviderEvent(kind="notice", text=f"{route.ref} failed repeatedly; skipping it for {cs / 60:.0f} min")
         if attempts and attempts[-1]["outcome"] == "fallback":
             attempts[-1]["outcome"] = "error"  # normal routes and the optional last resort are exhausted
-        end = self._exhausted(role, tried, last)
+        end = self._exhausted(role, tried, last, chain)
         end.attempts = attempts
         yield end
 
@@ -666,29 +679,33 @@ class Router:
                         ev.message.meta.setdefault("model", route.ref)
             yield ev
 
-    def _exhausted(self, role: str, tried: list[str], last: ProviderEvent | None) -> ProviderEvent:
+    def _exhausted(self, role: str, tried: list[str], last: ProviderEvent | None,
+                   chain: list[Route] | None = None) -> ProviderEvent:
         now = self.clock()
-        waits = [until - now for until, _, _ in self._chain_cooldowns(role, now)]
+        if chain is None:
+            chain = self.chain(role)
+        cooling = self._chain_cooldowns(chain, now)
+        waits = [until - now for until, _, _ in cooling]
         wait = min(waits) if waits else None
-        if not self.chain(role):
+        if not chain:
             return error_event(f"no model configured for role {role!r}; use /providers and choose a default model",
                                None, retryable=False)
         if not tried and not waits:
             return error_event(f"no credentials for role {role!r}: set the provider key_env variables, "
                                "or use /providers to add a provider and choose its model",
                                None, retryable=False)
-        if refused := self._refused(role, tried, last, now):  # no retry now, say what to fix; retry_after: it reopens
+        if refused := self._refused(tried, last, cooling):  # no retry now, say what to fix; retry_after: it reopens
             return error_event(refused[1], refused[0], retryable=False, retry_after=wait)
         why = f"; last error: {last.error}" if last is not None else ""
         hint = f"; next route reopens in {wait:.0f}s" if wait else ""
         return error_event(f"all routes for {role!r} failed or are cooling down{why}{hint}",
                            last.status if last is not None else 429, retryable=True, retry_after=wait)
 
-    def _chain_cooldowns(self, role: str, now: float) -> list[tuple[float, str, Cooldown]]:
-        """Live cooldowns that bear on ``role``: a credential of a chain provider, or a credential|model cooldown on a
+    def _chain_cooldowns(self, chain: list[Route], now: float) -> list[tuple[float, str, Cooldown]]:
+        """Live cooldowns that bear on this chain: a credential of a chain provider, or a credential|model cooldown on a
         model of the chain. A gate side call (D-081) cools a model this role never asks, and another provider's
         cooldown says nothing about this role's routes, so neither moves the wait hint or the refusal."""
-        routes = {(r.provider, r.model) for r in self.chain(role)}
+        routes = {(r.provider, r.model) for r in chain}
         out: list[tuple[float, str, Cooldown]] = []
         for key, cd in self.cooldowns.items():
             cred, scoped, model = key.partition("|")
@@ -697,13 +714,12 @@ class Router:
                 out.append((cd.until, name, cd))
         return out
 
-    def _refused(self, role: str, tried: list[str], last: ProviderEvent | None,
-                 now: float) -> tuple[int | None, str] | None:
+    def _refused(self, tried: list[str], last: ProviderEvent | None,
+                 cooling: list[tuple[float, str, Cooldown]]) -> tuple[int | None, str] | None:
         """Status and message when waiting cannot help: the provider refused the key or login (401, 403), or the key is
         over its spend limit (402) which a new key does not fix; on a later call too, while that credential, or a model
         of the chain on it, reopens first; or a local server is not running."""
         if last is None:  # nothing ran: the first of this chain's cooldowns to reopen holds the cause
-            cooling = self._chain_cooldowns(role, now)
             _, name, cd = min(cooling, key=lambda c: c[0], default=(0.0, "", Cooldown()))
             status, err = cd.status, cd.error or f"HTTP {cd.status}"
         else:

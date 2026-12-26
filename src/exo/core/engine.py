@@ -220,6 +220,8 @@ class CoreRuntime:
                          context=context_factory(tree) if context_factory is not None else tree, memory=slots.memory,
                          tool_specs=self._specs, run_tool=self.run_tool,
                          system_prompt=system_prompt, model=self._main_ref(), **loop_kw)
+        self.loop.session_model = self.store.main_model
+        self.router.active_main_refs = lambda: {st.model for st in self.loop._state.values() if st.running and st.model}
         self.loop.on_turn_end = self.observe_turn
         self.loop.before_turn = self._refresh_soul
         self.loop.system_extra = self._tutorial_line
@@ -578,9 +580,16 @@ class CoreRuntime:
                 raise CommandFailed(
                     "bad_request", f"this core runs the {self.seat.name!r} seat; it cannot start a thread for seat {seat!r}"
                 )
+        if b.model:
+            require_principal("change models")
+            try:
+                self.router.validate_ref("main", b.model)
+            except ValueError as exc:
+                raise CommandFailed("bad_model", str(exc)) from None
         with session_create_trace():
             info = await self.loop.create_session(title=b.title, seat=seat, model=b.model or self._main_ref(),
-                                                  cwd=b.cwd or self.cwd, agent=self.agent, kind=b.kind or "thread")
+                                                  cwd=b.cwd or self.cwd, agent=self.agent, kind=b.kind or "thread",
+                                                  main_model=b.model or None)
         why = self.cwd_note if not b.cwd else ""
         if note := workspace.cwd_notice(info.cwd or self.cwd, why):  # D-032: at session start
             self._cwd_seen.setdefault(info.id, set()).add(str(Path(info.cwd or self.cwd).resolve()))
@@ -737,15 +746,20 @@ class CoreRuntime:
 
     async def _models_set(self, b: s.ModelsSet) -> dict[str, Any]:
         require_principal("change models")
+        if b.session is not None:
+            self._info(b.session)  # check stored ownership before changing any role
         try:
+            if b.session is not None and b.role == "main":
+                routes = self.router.chain("main", preferred=b.model)
+                info = self.store.update_session(b.session, main_model=b.model)
+                self.hub.publish(s.SessionUpdated(session=info), b.session)
+                return {"role": b.role, "routes": [r.ref for r in routes]}
             self.router.prefer(b.role, b.model)  # the old routes stay as fallbacks
         except ValueError as exc:
             raise CommandFailed("bad_model", str(exc)) from None
         if b.role == "main":
             self._automatic_main = False
             self.loop.model = self._main_ref()
-        if b.session:
-            self.store.update_session(self._info(b.session).id, model=b.model)
         return {"role": b.role, "routes": self.router.roles[b.role]}
 
     async def _tools_list(self, b: s.ToolsList) -> dict[str, Any]:
