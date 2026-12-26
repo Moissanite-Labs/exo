@@ -853,7 +853,7 @@ export function mount(root) {
         finally { apply.disabled = false; }
       } }, defaults ? "Set default" : "Use model");
       modelPicker.replaceChildren(h("label", null, defaults ? "Default model for new threads" : "Main model", select),
-        h("p", null, "Changes the shared main route; existing fallbacks remain."), apply,
+        h("p", null, defaults ? "Applies to threads without their own model." : "Applies to this thread from its next turn."), apply,
         h("button", { class: "xc-btn", onclick: closePicker }, "Cancel"));
       modelPicker.hidden = false;
       select.focus();

@@ -221,7 +221,6 @@ class CoreRuntime:
                          tool_specs=self._specs, run_tool=self.run_tool,
                          system_prompt=system_prompt, model=self._main_ref(), **loop_kw)
         self.loop.session_model = self.store.main_model
-        self.router.active_main_refs = lambda: {st.model for st in self.loop._state.values() if st.running and st.model}
         self.loop.on_turn_end = self.observe_turn
         self.loop.before_turn = self._refresh_soul
         self.loop.system_extra = self._tutorial_line
@@ -437,9 +436,15 @@ class CoreRuntime:
                          "in core_plugins (and the seat's plugins list), then restart Exo.")
         # A configured broker binds arguments without relaxing optional policy hooks.
         required_hooks = frozenset({"exo-gate"}) if self.executor_required else frozenset()
-        for verdict in await self.plugins.hooks.afire("pre_tool_call", _fail_closed_plugins=required_hooks,
-                                                     _isolate_arguments=bound_mode,
-                                                     **self._hook_kw(call, ctx)):
+        # D-081 also spares this turn's chosen main route. A concurrent worker or
+        # unrelated session must never remove another gate's decision provider.
+        token = self.router.gate_main_ref.set(self.loop.main_ref_for(ctx.session) if ctx.session else None)
+        try:
+            verdicts = await self.plugins.hooks.afire("pre_tool_call", _fail_closed_plugins=required_hooks,
+                                                     _isolate_arguments=bound_mode, **self._hook_kw(call, ctx))
+        finally:
+            self.router.gate_main_ref.reset(token)
+        for verdict in verdicts:
             if not isinstance(verdict, dict):
                 continue
             if verdict.get("action") == "block":
@@ -750,7 +755,7 @@ class CoreRuntime:
             self._info(b.session)  # check stored ownership before changing any role
         try:
             if b.session is not None and b.role == "main":
-                routes = self.router.chain("main", preferred=b.model)
+                routes = self.router.stream_chain("main", main_ref=b.model)
                 info = self.store.update_session(b.session, main_model=b.model)
                 self.hub.publish(s.SessionUpdated(session=info), b.session)
                 return {"role": b.role, "routes": [r.ref for r in routes]}

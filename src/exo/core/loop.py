@@ -84,6 +84,7 @@ class _SessionState:
         self.steer: list[Message] = []
         self.running = self.accepting_steers = False
         self.model: str | None = None  # requested route for all calls of the running turn
+        self.main_ref: str | None = None  # authorized override, also used when a worker falls back to main
         self.total = Usage()
         self.stats: dict[str, int] = {}  # this turn's timing summary, filled as it runs (D-025)
 
@@ -197,7 +198,8 @@ class Loop:
             self.store.assert_open(session)  # locked while this send waited (a child that finished): no turn runs
             # Resolve after the queue lock and before the first await. A change during a turn
             # applies to the next one, including when this one takes steers or retries.
-            st.model = self.model_for(session)
+            st.main_ref = self.main_ref_for(session)
+            st.model = (st.main_ref if self.session_model else None) or self.model
             st.running = st.accepting_steers = True
             st.interrupt.clear()
             try:
@@ -205,6 +207,13 @@ class Loop:
             finally:
                 st.running = st.accepting_steers = False
                 st.interrupt.clear()
+
+    def main_ref_for(self, session: str) -> str | None:
+        """Only explicit choices override the configured main fallback chain."""
+        st = self._state.get(session)
+        if st is not None and st.running:
+            return st.main_ref
+        return self.session_model(session) if self.session_model else self.provider_opts.get("main_ref")
 
     def model_for(self, session: str) -> str | None:
         """The running turn's snapshot, or the choice for the next turn."""
@@ -499,7 +508,9 @@ class Loop:
         opts = dict(self.provider_opts)
         if st.model:
             opts["model"] = st.model
-            if self.session_model:
+            if st.main_ref:
+                opts["main_ref"] = st.main_ref
+            elif self.session_model and st.model != self.model:  # default changed during this turn
                 opts["main_ref"] = st.model
         # providers that route or cache per conversation send it as a header; all threads of one agent are one
         # conversation to them (D-028), so they share the provider's prompt cache

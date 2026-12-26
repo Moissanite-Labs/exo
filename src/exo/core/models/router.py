@@ -21,6 +21,7 @@ import threading
 import time
 import tomllib
 import hashlib
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Mapping
@@ -175,7 +176,7 @@ class Router:
             self.providers[name] = merge_provider(self.providers.get(name), spec)
         self.models: dict[str, dict] = dict(cat.get("models", {}))
         self.roles: dict[str, list[str]] = {**cat.get("roles", {}), **(roles or {})}
-        self.active_main_refs: Callable[[], set[str]] = set  # additional routes spared by gate decisions (D-081)
+        self.gate_main_ref: ContextVar[str | None] = ContextVar("gate_main_ref", default=None)
         self.provider_auth = dict(provider_auth or {})
         self.instances = dict(instances or {})
         self.env = os.environ if env is None else env
@@ -233,10 +234,17 @@ class Router:
                     "stop_reason": "Model-spend accounting is unavailable; ask the principal to review."}
 
     # --- resolution ----------------------------------------------------------
-    def chain(self, role: str = "main", *, preferred: str | None = None) -> list[Route]:
+    def chain(self, role: str = "main", *, main_ref: str | None = None) -> list[Route]:
         """Routes for ``role`` then its fallback roles, without duplicates."""
-        refs = [self.validate_ref(role, preferred).ref] if preferred is not None else []
+        refs: list[str] = []
         for r in [role, *ROLE_FALLBACK.get(role, [] if role == "main" else ["main"])]:
+            if r == "main" and main_ref is not None:
+                selected = self.validate_ref("main", main_ref)
+                if not self._allows(selected.provider, role):
+                    # A worker cannot skip a restricted parent route to reach paid fallbacks behind it.
+                    break
+                if main_ref not in refs:
+                    refs.append(main_ref)
             refs += [x for x in self.roles.get(r) or [] if x not in refs]
         return [rt for rt in map(Route.parse, refs) if self._allows(rt.provider, role)]
 
@@ -245,9 +253,10 @@ class Router:
         allowed = (self.providers.get(provider) or {}).get("roles")
         return not allowed or role in allowed
 
-    def tier_route(self, tier: str) -> Route | None:
+    def tier_route(self, tier: str, *, main_ref: str | None = None) -> Route | None:
         """First route of ``tier`` (then its fallbacks) whose provider has credentials, else None."""
-        return next((r for r in self.chain(tier) if self.credentials(r.provider)), None)
+        chain = self.stream_chain(tier, main_ref=main_ref)
+        return next((r for r in chain if self.credentials(r.provider)), None)
 
     def tier_of(self, ref: str) -> str | None:
         """The highest tier whose configured routes include ``ref``, or None for an unknown model."""
@@ -483,8 +492,20 @@ class Router:
         return Usage(**{**vars(usage), "cost_usd": round(cost, 8)})
 
     # --- streaming -----------------------------------------------------------
+    def stream_chain(self, role: str, *, main_ref: str | None = None) -> list[Route]:
+        """Resolve role fallbacks and apply the subscription boundary before credential selection."""
+        chain = self.chain(role, main_ref=main_ref)
+        cut = next((i for i, route in enumerate(chain)
+                    if (self.providers.get(route.provider) or {}).get("auth") == "chatgpt"), None)
+        if cut is not None:
+            # A subscription route is a billing boundary for every role. Routes placed ahead of it stay.
+            # Later API-key routes do not run after a missing, expired, or limited ChatGPT attempt.
+            chain = [*chain[:cut], *[route for route in chain[cut:]
+                     if (self.providers.get(route.provider) or {}).get("auth") == "chatgpt"]]
+        return chain
+
     async def stream(self, role: str, messages: list[Message], tools: list[ToolSpec],
-                     **opts: Any) -> AsyncIterator[ProviderEvent]:
+                     *, main_ref: str | None = None, **opts: Any) -> AsyncIterator[ProviderEvent]:
         """Stream from the first available route of ``role``, rotating sibling credentials
         then falling back to later routes until output has started. Ends with exactly one
         ``done`` or ``error``."""
@@ -493,21 +514,13 @@ class Router:
         last: ProviderEvent | None = None
         failed_credentials: set[str] = set()
         attempted_credentials: set[tuple[str, str]] = set()
-        # Only the engine's main loop supplies this turn snapshot. Never key selection by
+        # A worker inherits the parent's main fallback. Never key selection by
         # opts["session_id"], the provider cache key shared across an agent's threads.
-        main_ref = opts.pop("main_ref", None)
         try:
-            chain = self.chain(role, preferred=main_ref if role == "main" else None)
+            chain = self.stream_chain(role, main_ref=main_ref)
         except ValueError as exc:  # a persisted choice lost eligibility since it was selected
             yield error_event(str(exc), None, retryable=False)
             return
-        cut = next((i for i, route in enumerate(chain)
-                    if (self.providers.get(route.provider) or {}).get("auth") == "chatgpt"), None)
-        if cut is not None:
-            # A subscription route is a billing boundary for every role. Routes placed ahead of it stay.
-            # Later API-key routes do not run after a missing, expired, or limited ChatGPT attempt.
-            chain = [*chain[:cut], *[route for route in chain[cut:]
-                     if (self.providers.get(route.provider) or {}).get("auth") == "chatgpt"]]
         for provider in {r.provider for r in chain if (self.providers.get(r.provider) or {}).get("auth") == "chatgpt"}:
             await asyncio.to_thread(self._refresh_auth_context, provider)  # invalidate before reading route breakers
         # Breaker state is cheap; resolve credentials only when reaching a route, off the event loop.

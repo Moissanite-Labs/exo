@@ -32,8 +32,11 @@ The web client (`exo web`) runs `/context`, `/findings`, `/trace`, `/new`, `/ren
 and `/layout` is saved in the page. `/rename <title>` calls `POST /api/chat/sessions/<id>/rename`, which runs the
 `rename` built-in; double-clicking a thread title in the list renames it the same way.
 It also supports `/model [ref]`, `/model default [ref]` and `/default [ref]`: without a reference they open a picker
-(Esc closes it). As in the TUI, model selection changes the shared main route; `/model` also records the choice on the
-open thread. `/default` saves through the provider routes, so it works only on a page opened at 127.0.0.1 or localhost
+(Esc closes it). As in the TUI, `/model` picks the first route for the open thread from its next turn onward.
+Forks inherit that choice and can change it independently. The choice survives a restart. For a thread created
+before this change, run `/model` again to save a choice. Older model labels could come from an unverified client.
+Threads without an explicit choice use the shared default. Configured fallbacks and spend limits still apply.
+`/default` saves through the provider routes, so it works only on a page opened at 127.0.0.1 or localhost
 (D-034). A failed change keeps the line in the box. The web composer holds a `/name` it does not run but the core's
 `commands.list` has (`/grants`), or that is the terminal client's own (`/help`, `/quit`, `/usage`), or a near typo of
 one, with a note instead of starting a model turn. A near typo of a command the page runs (`/contex`) puts the

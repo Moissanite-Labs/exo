@@ -207,3 +207,71 @@ def test_changed_provider_restriction_refuses_stored_choice_without_fallback(tmp
         await eng.close()
 
     asyncio.run(run())
+
+
+def test_missing_configured_provider_still_falls_back_for_an_unselected_session(tmp_path):
+    async def run():
+        eng = CoreEngine(tmp_path, {"roles": {"main": ["removed:missing", "fake:offline"]}}, env={})
+        sid = (await command(eng, s.SessionCreate()))["session"]["id"]
+        assert (await eng.loop.send(sid, "hello")).stop_reason == "end"
+        assert events(eng, sid, s.ModelCall)[0].route == "fake:offline"
+        await eng.close()
+
+    asyncio.run(run())
+
+
+def test_active_worker_does_not_suppress_the_gate_decision(tmp_path):
+    async def run():
+        eng = engine(tmp_path)
+        eng.router.set_role("decision", [])
+        eng.router.set_role("aux", ["fake:fast"])
+        sid = (await command(eng, s.SessionCreate()))["session"]["id"]
+        eng.router.instances["fake"] = FakeProvider([tool_turn("glob", {"pattern": "*"}), '{"choice":"deny"}', "ok"])
+        verdicts = []
+
+        async def check_gate():
+            verdict = await ask_choice_result(eng.router, "state", "question", ["allow", "deny"], spare="main")
+            verdicts.append((verdict.route, verdict.choice))
+            return {"action": "block", "message": "denied"}
+
+        eng.plugins.hooks.register("pre_tool_call", check_gate, "test-gate")
+        brief = eng.agents._brief(sid, 0, {"goal": "review", "tier": "fast"}, str(tmp_path))
+        await eng.agents.run(sid, brief)
+        assert verdicts == [("fake:fast", "deny")]
+        await eng.close()
+
+    asyncio.run(run())
+
+
+def test_worker_main_fallback_obeys_parent_selection_and_subscription_boundary(tmp_path):
+    async def run():
+        eng = engine(tmp_path)
+        eng.router.set_role("standard", [])
+        sid = (await command(eng, s.SessionCreate()))["session"]["id"]
+        fake = eng.router.instances["fake"]
+        for model, status in [("fake:chosen", "done"), ("chatgpt:plan", "failed")]:
+            await command(eng, s.ModelsSet(session=sid, model=model))
+            brief = eng.agents._brief(sid, 0, {"goal": "review", "tier": "standard"}, str(tmp_path))
+            receipt = await eng.agents.run(sid, brief)
+            assert (receipt.model, receipt.status) == (model, status)
+        assert [c["opts"]["model"] for c in fake.calls] == ["chosen"]
+        await eng.close()
+
+    asyncio.run(run())
+
+
+def test_worker_failure_cannot_skip_subscription_to_reach_a_paid_default(tmp_path):
+    async def run():
+        eng = engine(tmp_path, max_retries=0)
+        eng.router.set_role("standard", ["fake:worker"])
+        missing = ProviderEvent(kind="error", status=404, error="missing model", retryable=True)
+        eng.router.instances["fake"] = fake = FakeProvider([missing, "must not run"])
+        eng.router.providers["chatgpt"]["roles"] = ["main"]
+        sid = (await command(eng, s.SessionCreate(model="chatgpt:plan")))["session"]["id"]
+        brief = eng.agents._brief(sid, 0, {"goal": "review", "tier": "standard"}, str(tmp_path))
+        receipt = await eng.agents.run(sid, brief)
+        assert receipt.status == "failed"
+        assert [c["opts"]["model"] for c in fake.calls] == ["worker"]
+        await eng.close()
+
+    asyncio.run(run())

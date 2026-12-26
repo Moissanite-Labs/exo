@@ -294,7 +294,7 @@ The Providers tab (D-034, demo data) is in `docs/ui/`: `web-providers.png` and `
 - Typing `/context`, `/findings` or `/trace` in the composer runs that report and shows it in the transcript.
   The plugin exposes this as `POST /api/chat/sessions/<id>/command` (names limited to those three, sent as the
   existing `command.run`): a plugin route, not a protocol change.
-- `/model <ref>` sets the shared main route through `POST /api/chat/sessions/<id>/model` (`session.get`, then the
+- `/model <ref>` selects the main model for this thread starting with its next turn through `POST /api/chat/sessions/<id>/model` (`session.get`, then the
   core's principal-only `models.set` for that thread). `/default <ref>` and `/model default <ref>` save the default
   through `POST /api/providers/default`, which answers a loopback page only (D-034): on a page opened at another
   address the note says so, and `/model` still works. Without a reference either one opens a picker under the box,

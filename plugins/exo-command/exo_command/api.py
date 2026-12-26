@@ -12,7 +12,7 @@ centre's source. A core that does not handle a command yet answers 501.
   POST /api/chat/sessions/<id>/unsteer     command.run unsteer    {message_id}; pulls a queued steer back (D-045)
   POST /api/chat/sessions/<id>/rename      command.run rename     {title}; principal only (D-069)
   POST /api/chat/sessions/<id>/command     command.run           {name, args}; read-only names only
-  POST /api/chat/sessions/<id>/model       session.get, then models.set {model}; the shared main route, principal only
+  POST /api/chat/sessions/<id>/model       session.get, then models.set {model} for this thread, principal only
   GET  /api/chat/models                    models.list           the /model picker's choices
   GET  /api/chat/panels                    open ui.panel panels, folded from the event stream
   POST /api/feedback                       feedback.send         {session, verdict, message_id, text}
@@ -191,7 +191,7 @@ async def _models(c, p, q, body):
 async def _model(c, p, q, body):
     # The core validates the route and enforces principal authority, just as for the TUI.
     model = _str(body, "model", required=True, limit=300)
-    # Validate the target before models.set changes the shared router (the core checks it afterwards).
+    # Keep the preflight for clients connected to an older core.
     await c.source.call(s.SessionGet(session=p[2]))
     return await c.source.call(s.ModelsSet(model=model, session=p[2]))
 
@@ -312,7 +312,7 @@ async def _schedule_edit(c, p, q, body):
 
 # ---------------------------------------------------------------- completion (D-037)
 WEB_COMMANDS = {"context": "what the next model call carries, part by part",
-                "model": "pick or set the shared main model; default <ref> saves the default",
+                "model": "pick the model for this thread or use default <ref> to save a default",
                 "default": "pick or set the default model for new threads",
                 "findings": "open harness findings", "trace": "how the harness performed this session",
                 "new": "start a new thread", "rename": "give this thread a new title",

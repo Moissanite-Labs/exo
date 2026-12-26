@@ -246,16 +246,20 @@ class Delegator:
         top = self._ceiling(parent)
         return tier if self.allow_upgrade or TIERS.index(tier) <= TIERS.index(top) else top
 
-    def route(self, tier: str) -> tuple[Any, str]:
+    def route(self, tier: str, main_ref: str | None = None) -> tuple[Any, str]:
         """(provider, "provider:model") for a tier. No usable tier route means the parent's own model."""
         e = self.engine
         if e.router.roles.get("delegate"):  # an explicit delegate role still wins
-            chain = e.router.chain("delegate")
+            chain = e.router.stream_chain("delegate", main_ref=main_ref)
             return e.router.provider("delegate"), chain[0].ref if chain else e.loop.model
-        route = e.router.tier_route(tier) if tier else None
+        route = e.router.tier_route(tier, main_ref=main_ref) if tier else None
+        if tier and main_ref:
+            # Keep the worker role's eligibility and subscription boundary even if no
+            # credentials are available. Its main fallback carries the parent selection.
+            return e.router.provider(tier), route.ref if route else main_ref
         main = e.router.chain("main")
         if route is None or (main and route == main[0]):
-            return e.loop.provider, e.loop.model
+            return e.loop.provider, main_ref or e.loop.model
         return e.router.provider(tier), route.ref
 
     async def _attempts(self, parent: str, b: Brief) -> Receipt:
@@ -264,7 +268,8 @@ class Delegator:
         if r.status != "failed" or not self.escalate_on_fail or b.tier not in TIERS:
             return r
         nxt = self._cap(parent, TIERS[min(TIERS.index(b.tier) + 1, len(TIERS) - 1)])
-        if nxt == b.tier or self.route(nxt)[1] == self.route(b.tier)[1]:
+        main_ref = self.engine.loop.main_ref_for(parent)
+        if nxt == b.tier or self.route(nxt, main_ref)[1] == self.route(b.tier, main_ref)[1]:
             return r
         return await self.run(parent, replace(b, id=new_id("k"), tier=nxt), escalated=True)
 
@@ -345,10 +350,13 @@ class Delegator:
                                       s.now_ts(), s.now_ts()))
         self._emit(parent, b, "queued", None, line)
         sid, code, why, result, loop, turn = "", "", "", None, None, None
-        provider, model = self.route(b.tier)
+        main_ref = self.engine.loop.main_ref_for(parent)
+        provider, model = self.route(b.tier, main_ref)
         try:
             async with self.sems.setdefault(b.depth, asyncio.Semaphore(self.limits.max_concurrent)):
                 loop = self._loop(b, provider, model)
+                if main_ref:
+                    loop.provider_opts["main_ref"] = main_ref
                 info = await loop.create_session(title=f"{b.role}: {b.goal[:60]}", model=model,
                                                  cwd=b.cwd or None, parent=parent or None,
                                                  agent=getattr(self.engine, "agent", None), kind="subagent")

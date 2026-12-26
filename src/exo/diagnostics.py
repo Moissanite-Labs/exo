@@ -84,7 +84,8 @@ def trace_text(eng: CoreEngine, session: str | None, last: int = 10, calls: bool
     served = (json.loads(rows[0]["body"]).get("route") if rows else "") or "no model call recorded yet"
     model = eng.loop.model_for(session) if session else eng.loop.model
     try:
-        chain = ", ".join(r.ref for r in eng.router.chain("main", preferred=model)) or "-"
+        main_ref = eng.loop.main_ref_for(session) if session else None
+        chain = ", ".join(r.ref for r in eng.router.stream_chain("main", main_ref=main_ref)) or "-"
     except ValueError:  # a previously selected route may no longer be eligible
         chain = "unavailable"
     head = [f"running on: {model or '-'} (session model {info.model if info else '-'}, last call served "
