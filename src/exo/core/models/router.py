@@ -253,9 +253,11 @@ class Router:
         allowed = (self.providers.get(provider) or {}).get("roles")
         return not allowed or role in allowed
 
-    def tier_route(self, tier: str, *, main_ref: str | None = None) -> Route | None:
+    def tier_route(self, tier: str) -> Route | None:
         """First route of ``tier`` (then its fallbacks) whose provider has credentials, else None."""
-        chain = self.stream_chain(tier, main_ref=main_ref)
+        return self.first_credentialed(self.stream_chain(tier))
+
+    def first_credentialed(self, chain: list[Route]) -> Route | None:
         return next((r for r in chain if self.credentials(r.provider)), None)
 
     def tier_of(self, ref: str) -> str | None:
@@ -492,16 +494,17 @@ class Router:
         return Usage(**{**vars(usage), "cost_usd": round(cost, 8)})
 
     # --- streaming -----------------------------------------------------------
+    def subscription(self, route: Route) -> bool:
+        return (self.providers.get(route.provider) or {}).get("auth") == "chatgpt"
+
     def stream_chain(self, role: str, *, main_ref: str | None = None) -> list[Route]:
         """Resolve role fallbacks and apply the subscription boundary before credential selection."""
         chain = self.chain(role, main_ref=main_ref)
-        cut = next((i for i, route in enumerate(chain)
-                    if (self.providers.get(route.provider) or {}).get("auth") == "chatgpt"), None)
+        cut = next((i for i, route in enumerate(chain) if self.subscription(route)), None)
         if cut is not None:
             # A subscription route is a billing boundary for every role. Routes placed ahead of it stay.
             # Later API-key routes do not run after a missing, expired, or limited ChatGPT attempt.
-            chain = [*chain[:cut], *[route for route in chain[cut:]
-                     if (self.providers.get(route.provider) or {}).get("auth") == "chatgpt"]]
+            chain = [*chain[:cut], *[route for route in chain[cut:] if self.subscription(route)]]
         return chain
 
     async def stream(self, role: str, messages: list[Message], tools: list[ToolSpec],
@@ -521,7 +524,7 @@ class Router:
         except ValueError as exc:  # a persisted choice lost eligibility since it was selected
             yield error_event(str(exc), None, retryable=False)
             return
-        for provider in {r.provider for r in chain if (self.providers.get(r.provider) or {}).get("auth") == "chatgpt"}:
+        for provider in {r.provider for r in chain if self.subscription(r)}:
             await asyncio.to_thread(self._refresh_auth_context, provider)  # invalidate before reading route breakers
         # Breaker state is cheap; resolve credentials only when reaching a route, off the event loop.
         skip = {r.ref for r in chain if self.route_open(r.ref, self.clock())}

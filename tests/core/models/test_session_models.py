@@ -252,7 +252,7 @@ def test_worker_main_fallback_obeys_parent_selection_and_subscription_boundary(t
         for model, status in [("fake:chosen", "done"), ("chatgpt:plan", "failed")]:
             await command(eng, s.ModelsSet(session=sid, model=model))
             brief = eng.agents._brief(sid, 0, {"goal": "review", "tier": "standard"}, str(tmp_path))
-            receipt = await eng.agents.run(sid, brief)
+            receipt = await eng.agents._attempts(sid, brief)
             assert (receipt.model, receipt.status) == (model, status)
         assert [c["opts"]["model"] for c in fake.calls] == ["chosen"]
         await eng.close()
@@ -269,9 +269,28 @@ def test_worker_failure_cannot_skip_subscription_to_reach_a_paid_default(tmp_pat
         eng.router.providers["chatgpt"]["roles"] = ["main"]
         sid = (await command(eng, s.SessionCreate(model="chatgpt:plan")))["session"]["id"]
         brief = eng.agents._brief(sid, 0, {"goal": "review", "tier": "standard"}, str(tmp_path))
-        receipt = await eng.agents.run(sid, brief)
+        receipt = await eng.agents._attempts(sid, brief)
         assert receipt.status == "failed"
         assert [c["opts"]["model"] for c in fake.calls] == ["worker"]
+        await eng.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("first_available", [False, True])
+def test_worker_subscription_boundary_also_holds_without_session_selection(tmp_path, first_available):
+    async def run():
+        eng = engine(tmp_path, max_retries=0)
+        eng.router.set_role("main", ["fake:default", "fake:backup"])
+        first = ["fake:default"] if first_available else []
+        eng.router.set_role("standard", [*first, "chatgpt:plan", "fake:secondary"])
+        missing = ProviderEvent(kind="error", status=404, error="missing model", retryable=True)
+        eng.router.instances["fake"] = fake = FakeProvider([missing, "must not run"])
+        sid = (await command(eng, s.SessionCreate()))["session"]["id"]
+        brief = eng.agents._brief(sid, 0, {"goal": "review", "tier": "standard"}, str(tmp_path))
+        receipt = await eng.agents._attempts(sid, brief)
+        assert receipt.status == "failed"
+        assert [c["opts"]["model"] for c in fake.calls] == (["default"] if first_available else [])
         await eng.close()
 
     asyncio.run(run())

@@ -252,11 +252,14 @@ class Delegator:
         if e.router.roles.get("delegate"):  # an explicit delegate role still wins
             chain = e.router.stream_chain("delegate", main_ref=main_ref)
             return e.router.provider("delegate"), chain[0].ref if chain else e.loop.model
-        route = e.router.tier_route(tier, main_ref=main_ref) if tier else None
-        if tier and main_ref:
-            # Keep the worker role's eligibility and subscription boundary even if no
-            # credentials are available. Its main fallback carries the parent selection.
-            return e.router.provider(tier), route.ref if route else main_ref
+        chain = e.router.stream_chain(tier, main_ref=main_ref) if tier else []
+        route = e.router.first_credentialed(chain)
+        plan = next((r for r in chain if e.router.subscription(r)), None)
+        if tier and (main_ref or plan):
+            # Even with no login, or when the first route matches main, switching
+            # providers here would drop the worker's subscription boundary.
+            requested = route or plan
+            return e.router.provider(tier), requested.ref if requested else (main_ref or "")
         main = e.router.chain("main")
         if route is None or (main and route == main[0]):
             return e.loop.provider, main_ref or e.loop.model
@@ -269,6 +272,14 @@ class Delegator:
             return r
         nxt = self._cap(parent, TIERS[min(TIERS.index(b.tier) + 1, len(TIERS) - 1)])
         main_ref = self.engine.loop.main_ref_for(parent)
+        if r.error_code in ("error", "timeout"):
+            # A failed subscription call cannot become an API-key call via automatic tier escalation.
+            router = self.engine.router
+            role = "delegate" if router.roles.get("delegate") else b.tier
+            # Include main separately because a restricted provider may be absent from the worker role.
+            routes = router.chain(role, main_ref=main_ref) + router.chain("main", main_ref=main_ref)
+            if any(router.subscription(route) for route in routes):
+                return r
         if nxt == b.tier or self.route(nxt, main_ref)[1] == self.route(b.tier, main_ref)[1]:
             return r
         return await self.run(parent, replace(b, id=new_id("k"), tier=nxt), escalated=True)
